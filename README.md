@@ -45,6 +45,47 @@ Never moved: Period Closing Voucher (redo the year-end closing), Repost Item Val
 Cost Center Allocation, Budget, BOM, Transaction Deletion Record. Documents that use a Treis account, warehouse, cost center,
 address or GSTIN with no FFE twin stay until it is mapped in `extra`.
 
+## Reverse move (move_to_treis)
+
+Moves every document dated before 2025-09-29 from the renamed company (FuelBuddy Future Energy Private Limited, formerly Treis)
+to the re-created Treis Solutions LLP, the same way. Then Treis hands the stock it holds at the cutoff to the renamed company on
+28 Sep 23:59:59: a Material Issue in Treis, a Material Receipt in the renamed company.
+
+Before it:
+
+- the company is renamed (name and abbreviation)
+- Treis Solutions LLP is re-created with twins of its accounts, warehouses and cost centers, and its Company defaults are set
+
+```js
+frappe.call({method: "fuelbuddy_india.move_to_treis.start", args: {dry_run: 1}, callback: r => console.log(r.message)})
+frappe.call({method: "fuelbuddy_india.move_to_treis.start", args: {dry_run: 0, keep: 0}, callback: r => console.log(r.message)})
+```
+
+`keep` must be 0 (it refuses 1). `extra` defaults to `sites/<site>/private/rename_treis/extra.json`, which rename_treis.treis
+writes (add twins made by hand there; an explicit `extra` wins). To keep the load on prod low it does one thing at a time: one
+document per commit (`batch` is ignored, always 1), together with its Repost Item Valuations that existed when the run started,
+one statement at a time, and one run at a time (every run, with or without `only`, takes the same lock as move_to_ffe; none
+starts while a rename_treis step runs; `start` refuses while a move is queued or running). The stock hand-over goes one
+item/warehouse pair per commit: the issue, the receipt, ERPNext's shift of the later stock rows and a queued repost. That makes
+the run long (likely days), so run it in a screen or tmux session on the server with
+`bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'keep': 0}"`
+rather than with `start`, which holds a long-queue worker for the whole run (ERPNext's hourly reposts use that queue) and stops
+after 7 days (check `status`, then start it again). Stop ERPNext's repost job for the move: Item-and-Warehouse reposts dated
+before the cutoff and reposts queued during the move only follow it with `rename_treis.riv_company` (the run prints a warning at
+its start while such reposts are queued and the job is on). Until then nobody should press "Start Reposting" on a Repost Item
+Valuation: it runs the job even while it is stopped, and any user who can open one can press it. Start the job again after
+`riv_company` (below). To stop it:
+
+```
+bench --site <site> execute frappe.db.set_value --args "['Scheduled Job Type', {'method': 'erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries'}, 'stopped', 1]"
+```
+
+`run()` also takes `only` (a list of doctypes to move) and `finish` (0 skips the sweep, the stock hand-over and the Bins; the
+default with `only`); a last run without `only` finishes.
+
+Re-running is safe, also after a killed or failed run: it continues with whatever is still before the cutoff in the renamed
+company and never hands the stock over twice (the hand-over receipts stay where they are).
+
 ## Rename (rename_treis)
 
 Phase 1, before the reverse move: renames Treis Solutions LLP to FuelBuddy Future Energy Private Limited (abbreviation TSL ->
