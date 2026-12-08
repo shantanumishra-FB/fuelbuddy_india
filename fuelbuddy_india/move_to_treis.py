@@ -10,14 +10,19 @@
 #   bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0}"  (on the server, in screen / tmux)
 #   or POST /api/method/fuelbuddy_india.move_to_treis.start {"dry_run": 0} (System Manager; holds a long-queue worker for days)
 # Progress: Error Log "move_to_ffe started" (updated every 10 s). Result: Error Log "move_to_ffe finished".
+import functools
 import json
 import os
+import sys
 import time
 
 import frappe
 from frappe.utils import add_days, cint, date_diff, flt, getdate, now_datetime, nowdate
 from frappe.utils.background_jobs import is_job_enqueued
+from rq import get_current_job
 from rq.timeouts import BaseTimeoutException
+
+from fuelbuddy_india.rename_treis import Refused
 
 OLD = "FuelBuddy Future Energy Private Limited"
 NEW = "Treis Solutions LLP"
@@ -108,6 +113,23 @@ def status():
 	return st
 
 
+def exits_on_refusal(fn):
+	"""bench execute: a refusal exits 1 with its message (v14 execute retries a method that raised through eval and ends on a
+	NameError). In an RQ job (start) it raises, so the job fails and frappe logs it."""
+
+	@functools.wraps(fn)
+	def wrapped(*args, **kwargs):
+		try:
+			return fn(*args, **kwargs)
+		except Refused as e:
+			if get_current_job():
+				raise
+			sys.exit(f"move_to_treis.{fn.__name__}: {e}")
+
+	return wrapped
+
+
+@exits_on_refusal
 def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, only=None, finish=None):
 	"""One document per commit (batch is ignored, always 1); one run at a time: every run, with only or not, takes the lock
 	move_to_ffe, as the forward move does, and none starts while a rename_treis step runs. only = some doctypes to move (a
@@ -119,8 +141,7 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 	elif not frappe.db.sql("select get_lock(%s, 0)", lock)[0][0]:
 		busy = f"{lock} is already running"
 	if busy:
-		print(busy, flush=True)  # bench execute retries a failed method through eval and ends on a NameError
-		frappe.throw(busy)
+		frappe.throw(busy, Refused)
 	try:
 		m = Move(**args)
 		if only:
@@ -147,13 +168,13 @@ def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account):
 		extra = json.loads(extra or "{}")
 	extra = extra or {}
 	if not isinstance(extra, dict) or not all(isinstance(v, dict) for v in extra.values()):
-		frappe.throw('extra must look like {"Bank Account": {"old name": "new name"}}')
+		frappe.throw('extra must look like {"Bank Account": {"old name": "new name"}}', Refused)
 	if old == new or not frappe.db.exists("Company", old) or not frappe.db.exists("Company", new):
-		frappe.throw("old and new must be two different Company names")
+		frappe.throw("old and new must be two different Company names", Refused)
 	if not cutoff:
-		frappe.throw("move_to_ffe: cutoff is required, e.g. 2025-09-29")
+		frappe.throw("move_to_ffe: cutoff is required, e.g. 2025-09-29", Refused)
 	if flag(keep, 1):
-		frappe.throw("reverse move: run it with keep=0 (the chain rules only exist for the forward move)")
+		frappe.throw("reverse move: run it with keep=0 (the chain rules only exist for the forward move)", Refused)
 	return {"dry_run": flag(dry_run, 1), "batch": 1, "keep": flag(keep, 1), "extra": extra,  # batch: 1 whatever is passed
 		"old": old, "new": new, "cutoff": str(getdate(cutoff)), "stock_account": stock_account or ""}
 
@@ -167,7 +188,7 @@ def flag(v, default):
 		return 1
 	if s in ("0", "false", "no"):
 		return 0
-	frappe.throw(f"move_to_ffe: use 0 or 1, not {v!r}")
+	frappe.throw(f"move_to_ffe: use 0 or 1, not {v!r}", Refused)
 
 
 def fmt(sec):
