@@ -105,9 +105,10 @@ reopened meanwhile.
 `run()` also takes `only` (a list of doctypes to move) and `finish` (0 skips the sweep, the stock hand-over and the Bins; the
 default with `only`); the last run, without `only` or `finish` and with the site closed, finishes.
 
-`run` and `start` also take `old` (the renamed company, default FuelBuddy Future Energy Private Limited), `new` (the re-created
-one, default Treis Solutions LLP) and `cutoff` (default 2025-09-29; a value that is not a date is refused). Once rename_treis has
-written `args.json` (Rename, below), the move refuses unless `old` is its `new`, `new` its `old` and `cutoff` its `cutoff`:
+`run` and `start` also take `old` (the renamed company, default FuelBuddy Future Energy Private Limited) and `new` (the
+re-created one, default Treis Solutions LLP), both spelt exactly as in the database, letter case included, and `cutoff` (default
+2025-09-29, written YYYY-MM-DD). Once rename_treis has written `args.json` (Rename, below), the move refuses unless `old` is its
+`new`, `new` its `old` and `cutoff` its `cutoff`:
 
 ```
 bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 1, 'keep': 0, 'old': 'FuelBuddy Future Energy Private Limited', 'new': 'Treis Solutions LLP', 'cutoff': '2025-09-29'}"
@@ -172,23 +173,23 @@ Then stop the repost job (Reverse move, above), reopen the site (below) and run 
 
 Every step also takes `old`, `new`, `old_abbr`, `new_abbr` and `cutoff` (defaults: Treis Solutions LLP, FuelBuddy Future Energy
 Private Limited, TSL, FFEPL, 2025-09-29): rename turns `old` into `new` and `old_abbr` into `new_abbr`, treis re-creates `old`.
-A step refuses an empty value, `old` = `new`, an abbreviation with anything but letters and digits, `old_abbr` = `new_abbr`, and
-a cutoff that is not a date written YYYY-MM-DD. The first write step that passes its checks records the values in `args.json`
-(evidence, below); while it exists, every step except `preflight` and `compare` refuses other values. Pass the same values to
-every step; delete `args.json` only if the database was restored to before the rename. `preflight` prints the values in use and
-the recorded ones:
+A step refuses an empty value, `old` = `new`, an abbreviation with anything but letters and digits, `old_abbr` = `new_abbr`, a
+name or abbreviation spelt otherwise than in the database (letter case included) and a cutoff that is not a date written
+YYYY-MM-DD. The first write step that passes its checks records the values in `args.json` (evidence, below); while it exists,
+every step except `preflight` and `compare` refuses other values. Pass the same values to every step: `args.json` only goes with
+the whole evidence folder after restoring a backup (below), never on its own. `preflight` prints the values in use and the
+recorded ones:
 
 ```
 bench --site <site> execute fuelbuddy_india.rename_treis.preflight --kwargs "{'old': 'Treis Solutions LLP', 'new': 'FuelBuddy Future Energy Private Limited', 'old_abbr': 'TSL', 'new_abbr': 'FFEPL', 'cutoff': '2025-09-29'}"
 ```
 
 Evidence goes to `sites/<site>/private/rename_treis/` under the bench folder (every step prints the full path): `steps.jsonl`, one
-JSON per step, `args.json` (the values every step must use), `extra.json` (move_to_treis's default `extra`) and `abbr.sql`. A
-manual replay of it
-(`bench --site <site> mariadb < <bench>/sites/<site>/private/rename_treis/abbr.sql`) works only while the `_rn_map` table exists
-and must be followed by `abbr`, which runs the statements again (they then change nothing but take as long) and drops `_rn_map`:
-run `abbr` itself unless bench can't. After restoring any backup, move that folder away (keep it to look at) and start again from
-`preflight`: its files describe the database as it was before the restore.
+JSON per step, `args.json` (the values every step must use), `extra.json` (move_to_treis's default `extra`) and `abbr.sql`.
+A manual replay of it (`bench --site <site> mariadb < <bench>/sites/<site>/private/rename_treis/abbr.sql`) works only while the
+`_rn_map` table exists and must be followed by `abbr`, which runs the statements again (they then change nothing but take as
+long) and drops `_rn_map`: run `abbr` itself unless bench can't. After restoring any backup, move that folder away (keep it to
+look at) and start again from `preflight`: its files describe the database as it was before the restore.
 
 After killing a step (or losing the SSH session), wait until `SHOW PROCESSLIST` no longer shows its statement (or KILL that
 connection) before running it again: the rename_treis lock is held until then. After a killed `rename`, run `rename` again: it

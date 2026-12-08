@@ -10,7 +10,8 @@
 # args.json, and while it exists every step but preflight and compare refuses other values.
 # Write steps refuse unless the site is closed (preflight shows every check), audit / snap / chain / split while a move runs;
 # every step exits non-zero with the real error.
-# Evidence (steps.jsonl, one JSON per step, abbr.sql, extra.json for move_to_treis): sites/<site>/private/rename_treis.
+# Evidence (steps.jsonl, one JSON per step, args.json, abbr.sql, extra.json for move_to_treis): sites/<site>/private/rename_treis.
+import contextlib
 import functools
 import glob
 import hashlib
@@ -73,12 +74,22 @@ def set_args(kw):
 			frappe.throw(f"{k} {a[k]!r}: letters A-Z, a-z and digits 0-9 only", Refused)
 	if a["old_abbr"].lower() == a["new_abbr"].lower():
 		frappe.throw(f"old_abbr and new_abbr must differ, not both {a['old_abbr']!r}", Refused)
-	try:  # strict: year first, a real day
-		a["cutoff"] = "%04d-%02d-%02d" % time.strptime(a["cutoff"], "%Y-%m-%d")[:3]
-	except ValueError:
-		frappe.throw(f"cutoff {a['cutoff']!r} is not a date: give it as YYYY-MM-DD, e.g. 2025-09-29", Refused)
+	a["cutoff"] = strict_date(a["cutoff"])
+	for k, col in (("old", "name"), ("new", "name"), ("old_abbr", "abbr"), ("new_abbr", "abbr")):
+		# MariaDB matches ignoring case and trailing spaces, Python and REPLACE() don't: the stored spelling only
+		stored = [v for v in frappe.db.sql_list(f"select {col} from tabCompany where {col} = %s", a[k]) if v != a[k]]
+		if stored:
+			frappe.throw(f"{k} {a[k]!r} is spelt {stored[0]!r} in the database: pass it exactly as stored", Refused)
 	OLD, NEW, OLD_ABBR, NEW_ABBR, CUTOFF = (a[k] for k in ARGS)
 	print("values in use:", a, flush=True)
+
+
+def strict_date(value):
+	"""value as YYYY-MM-DD (time.strptime: year first, a real day), normalised; anything else is refused."""
+	try:
+		return "%04d-%02d-%02d" % time.strptime(value.strip(), "%Y-%m-%d")[:3]
+	except (AttributeError, TypeError, ValueError):  # AttributeError / TypeError: not text
+		frappe.throw(f"cutoff {value!r} is not a date: give it as YYYY-MM-DD, e.g. 2025-09-29", Refused)
 
 
 def in_use():
@@ -90,8 +101,8 @@ def check_args():
 	rec = load("args.json")
 	if rec is not None and rec != in_use():
 		frappe.throw(f"the values in use {in_use()} differ from the ones the first write step recorded in "
-			f"{ev('args.json', make=False)}: {rec}. Pass the same values to every step (delete args.json only if the database was "
-			"restored to before the rename)", Refused)
+			f"{ev('args.json', make=False)}: {rec}. Pass the same values to every step (after restoring a backup, move the whole "
+			"evidence folder away, never args.json alone)", Refused)
 
 
 def write_step(fn):
@@ -117,7 +128,8 @@ def write_step(fn):
 		except BaseException as e:
 			frappe.db.rollback()
 			if fresh and isinstance(e, Refused):  # the step's own guards refuse before it writes: nothing to record
-				os.remove(ev("args.json", make=False))
+				with contextlib.suppress(FileNotFoundError):  # already gone: the Refused still goes up
+					os.remove(ev("args.json", make=False))
 			raise
 		finally:
 			frappe.db.sql("select release_lock('move_to_ffe')")
@@ -200,8 +212,13 @@ def log(step, **kw):
 
 
 def save(name, obj, indent=1):
-	with open(ev(name), "w") as f:
+	"""Writes <name>.tmp, then replaces the file with it: a kill or a full disk never leaves a partial file."""
+	p = ev(name)
+	with open(p + ".tmp", "w") as f:
 		json.dump(obj, f, indent=indent, default=str)
+		f.flush()
+		os.fsync(f.fileno())  # a late write error (full disk) surfaces here, before the replace
+	os.replace(p + ".tmp", p)
 
 
 def load(name, default=None):
@@ -246,7 +263,7 @@ def preflight():
 	rec = load("args.json")
 	print("args.json (recorded by the first write step):", "none recorded" if rec is None else rec, flush=True)
 	if rec not in (None, in_use()):
-		print("FAIL args.json differs from the values in use: every step but compare refuses them", flush=True)
+		print("FAIL args.json differs from the values in use: every step but preflight and compare refuses them", flush=True)
 	checks = closed_site(backup=True)
 	for label, ok in checks:
 		print("pass" if ok else "FAIL", label, flush=True)

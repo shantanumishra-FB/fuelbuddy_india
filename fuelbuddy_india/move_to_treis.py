@@ -24,7 +24,7 @@ from frappe.utils.background_jobs import is_job_enqueued
 from rq import get_current_job
 from rq.timeouts import BaseTimeoutException
 
-from fuelbuddy_india.rename_treis import Refused, closed_site, load
+from fuelbuddy_india.rename_treis import Refused, closed_site, load, strict_date
 
 OLD = "FuelBuddy Future Energy Private Limited"
 NEW = "Treis Solutions LLP"
@@ -200,19 +200,14 @@ def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account, pau
 	extra = extra or {}
 	if not isinstance(extra, dict) or not all(isinstance(v, dict) for v in extra.values()):
 		frappe.throw('extra must look like {"Bank Account": {"old name": "new name"}}', Refused)
-	if old == new or not frappe.db.exists("Company", old) or not frappe.db.exists("Company", new):
-		frappe.throw("old and new must be two different Company names", Refused)
+	if old == new or not all(isinstance(c, str) and frappe.db.get_value("Company", c, "name") == c for c in (old, new)):
+		frappe.throw("old and new must be two different Company names, spelt exactly as in the database", Refused)
 	if not cutoff:
 		frappe.throw("move_to_ffe: cutoff is required, e.g. 2025-09-29", Refused)
-	try:
-		day = getdate(cutoff)
-	except (frappe.ValidationError, ValueError, OverflowError):  # getdate throws on text dateutil can't read
-		day = None
-	if not day:
-		frappe.throw(f"move_to_ffe: cutoff {cutoff!r} is not a date, e.g. 2025-09-29", Refused)
+	day = strict_date(cutoff)  # YYYY-MM-DD only, as rename_treis
 	rec = load("args.json")  # rename_treis's values: this move runs the other way round
-	if rec is not None and [old, new, str(day)] != [rec.get("new"), rec.get("old"), rec.get("cutoff")]:
-		frappe.throw(f"old {old!r}, new {new!r}, cutoff {str(day)!r} do not match rename_treis's args.json {rec}: old must be its "
+	if rec is not None and [old, new, day] != [rec.get("new"), rec.get("old"), rec.get("cutoff")]:
+		frappe.throw(f"old {old!r}, new {new!r}, cutoff {day!r} do not match rename_treis's args.json {rec}: old must be its "
 			"new, new its old and cutoff its cutoff", Refused)
 	if flag(keep, 1):
 		frappe.throw("reverse move: run it with keep=0 (the chain rules only exist for the forward move)", Refused)
@@ -223,7 +218,7 @@ def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account, pau
 	if not 0 <= secs <= 60:  # also refuses nan / inf
 		frappe.throw(f"move_to_ffe: pause is seconds to sleep after each document, 0 to 60, not {pause!r}", Refused)
 	return {"dry_run": flag(dry_run, 1), "batch": 1, "keep": flag(keep, 1), "extra": extra,  # batch: 1 whatever is passed
-		"old": old, "new": new, "cutoff": str(day), "stock_account": stock_account or "", "pause": secs}
+		"old": old, "new": new, "cutoff": day, "stock_account": stock_account or "", "pause": secs}
 
 
 def flag(v, default):
