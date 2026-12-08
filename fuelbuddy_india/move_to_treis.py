@@ -176,7 +176,7 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 		m = Move(**args)
 		if only:
 			m.dts = {k: v for k, v in m.dts.items() if k in only}
-		m.finish = finish
+		m.finish, m.only = finish, bool(only)
 		return m.run()
 	except Exception as e:
 		st = _cache().get_value("move_to_ffe:progress") or {}
@@ -1081,13 +1081,19 @@ class Move:
 			if dt == "Stock Entry":
 				q, v = q + " and ifnull(remarks, '') not like %s", v + (HANDOVER,)
 		try:
-			return frappe.db.sql(f"set statement max_statement_time = {COUNT_LIMIT} for {q}", v)[0][0]
-		except BaseTimeoutException:
-			raise
-		except Exception:  # too big to count quickly: move it without a percentage
-			return None
+			r = self.limited(q, v)  # None: too big to count quickly, move it without a percentage
+			return r[0][0] if r else None
 		finally:
 			self.track += time.time() - t
+
+	def limited(self, q, v):
+		"""The rows of q, or None when it runs over COUNT_LIMIT seconds (MariaDB stops it)."""
+		try:
+			return frappe.db.sql(f"set statement max_statement_time = {COUNT_LIMIT} for {q}", v)
+		except Exception as e:
+			if e.args and frappe.db.is_statement_timeout(e):
+				return None
+			raise
 
 	def progress(self, dt, last, state="running", force=False):
 		"""Counts in the Error Log title, details in its text, the same in the cache for status(); every PROGRESS_EVERY seconds."""
@@ -1166,36 +1172,43 @@ class Move:
 		if notes:
 			lines.append("stock:")
 			lines += ["  " + n for n in notes]
+		over = f"not counted (over {COUNT_LIMIT} s)"
 		if not self.dry_run:
 			still = []
 			for dt, s in self.stats.items():
 				hand = " and ifnull(remarks, '') not like %s" if dt == "Stock Entry" else ""
-				n = frappe.db.sql(f"select count(*) from `tab{dt}` where company = %s and `{self.dts[dt] or 'creation'}` < %s{hand}",
-					(self.old, self.cutoff) + ((HANDOVER,) if hand else ()))[0][0]
-				if n - s["kept"] - s["failed"] > 0:
-					still.append(f"  {dt}: {n - s['kept'] - s['failed']}")
+				n = self.limited(f"select count(*) from `tab{dt}` where company = %s and `{self.dts[dt] or 'creation'}` < %s{hand}",
+					(self.old, self.cutoff) + ((HANDOVER,) if hand else ()))
+				if n is None:
+					still.append(f"  {dt}: {over}")
+				elif n[0][0] - s["kept"] - s["failed"] > 0:
+					still.append(f"  {dt}: {n[0][0] - s['kept'] - s['failed']}")
 			if still:
 				lines.append(f"still on {self.old} although nothing keeps them (made or changed during the run): run again")
 				lines += still
 			if "Payment Ledger Entry" in self.ledgers:
-				split = frappe.db.sql("""select distinct p.voucher_type, p.voucher_no, p.company, p.against_voucher_type, p.against_voucher_no,
+				split = self.limited("""select distinct p.voucher_type, p.voucher_no, p.company, p.against_voucher_type, p.against_voucher_no,
 						o.company from `tabPayment Ledger Entry` p join `tabPayment Ledger Entry` o on o.voucher_type = p.against_voucher_type
 						and o.voucher_no = p.against_voucher_no and o.against_voucher_no = o.voucher_no and o.delinked = 0
 					where p.delinked = 0 and p.company in %(cos)s and o.company in %(cos)s
 						and p.company != o.company limit 50""", {"cutoff": self.cutoff, "cos": (self.old, self.new)})
-				if split:
+				if split is None:
+					lines.append(f"payments in a different company than the document they settle: {over}")
+				elif split:
 					lines.append(f"payments in a different company than the document they settle (first 50, settle them by hand): {len(split)}")
 					lines += [f"  {x[0]} {x[1]} ({x[2]}) -> {x[3]} {x[4]} ({x[5]})" for x in split]
 		left = []
-		for d in frappe.get_all("DocType", filters={"is_submittable": 1, "istable": 0}, pluck="name"):
+		for d in [] if getattr(self, "only", False) else frappe.get_all("DocType", filters={"is_submittable": 1, "istable": 0}, pluck="name"):
 			if d in self.dts or d in LEDGERS or d in ("Repost Item Valuation", "Serial and Batch Bundle") or not frappe.db.table_exists(d):
 				continue
 			cols = self.cols(d)
 			f = next((g for g in ("posting_date", "transaction_date") if g in cols), None)
 			if "company" in cols and f:
-				c = frappe.db.sql(f"select count(*) from `tab{d}` where company = %s and `{f}` < %s and docstatus < 2", (self.old, self.cutoff))[0][0]
-				if c:
-					left.append(f"  {d}: {c}" + (" (redo the year-end closing after the move)" if d == "Period Closing Voucher" else ""))
+				c = self.limited(f"select count(*) from `tab{d}` where company = %s and `{f}` < %s and docstatus < 2", (self.old, self.cutoff))
+				if c is None:
+					left.append(f"  {d}: {over}")
+				elif c[0][0]:
+					left.append(f"  {d}: {c[0][0]}" + (" (redo the year-end closing after the move)" if d == "Period Closing Voucher" else ""))
 		if left:
 			lines.append(f"other {self.old} documents before {self.cutoff} this move leaves alone:")
 			lines += left
