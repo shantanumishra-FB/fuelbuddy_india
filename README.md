@@ -86,6 +86,11 @@ item/warehouse pair per commit: the issue, the receipt, ERPNext's shift of the l
 the run long (likely days), so prefer bench execute to `start`, which holds a long-queue worker for the whole run and stops after
 7 days (check `status`, then start it again).
 
+`pause` (`run` and `start`; seconds from 0 to 60, default 0) sleeps after each document's commit, outside any transaction, in the
+move and the sweep. On a laptop copy of prod a Delivery Note took about 45 ms, a Sales Invoice 25 ms and a Sales Order 12 ms, so
+`'pause': 0.05` roughly halves the load of the heaviest documents (and cuts it more for the lighter ones) and adds about 28 h
+over the 2 million documents.
+
 ERPNext's repost job stays stopped from part 1 until after `riv_company`: Item-and-Warehouse reposts dated before the cutoff and
 reposts queued during the move only follow it with `rename_treis.riv_company`. A real run refuses unless the job is stopped and no
 repost job of this site is queued or running in RQ (also when it can't reach RQ); it checks again every 10 s and, when that

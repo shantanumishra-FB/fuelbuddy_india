@@ -95,11 +95,11 @@ COUNT_LIMIT = 10  # seconds a doctype's total count may take; past it the progre
 
 
 @frappe.whitelist(methods=["POST"])
-def start(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT):
+def start(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, pause=0):
 	"""Queue the move on the long queue, unless a move (this one or move_to_ffe) is queued or running. dry_run=1 only counts.
 	batch is ignored: always one document per commit. Never the last step (finish=0): it needs bench execute with the site closed."""
 	frappe.only_for("System Manager")
-	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
+	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account, pause)
 	if is_job_enqueued("move_to_ffe") or not frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0]:
 		frappe.throw("move_to_ffe is already queued or running (see status): one run at a time")
 	# ponytail: holds one long-queue worker for the whole run (days at one document per commit); prefer bench execute on the server
@@ -149,13 +149,14 @@ def repost_job_risks():
 
 
 @exits_on_refusal
-def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, only=None, finish=None):
+def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, only=None, finish=None,
+		pause=0):
 	"""One document per commit (batch is ignored, always 1); one run at a time: every run, with only or not, takes the lock
 	move_to_ffe, as the forward move does, and none starts while a rename_treis step runs. only = some doctypes to move (a
 	filter); finish=0 skips sweep / hand-over / Bins (the default with only); a last run without only finishes, and only with the
-	site closed. A real run needs ERPNext's repost job stopped."""
+	site closed. A real run needs ERPNext's repost job stopped. pause = seconds to sleep after each document's commit."""
 	frappe.flags.webhooks = {}  # no webhook fires from this process, even from a stale cache (v14 run_webhooks reads this flag first)
-	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
+	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account, pause)
 	lock, busy = "move_to_ffe", None
 	if not frappe.db.sql("select is_free_lock('rename_treis')")[0][0]:
 		busy = "a rename_treis step is running (lock rename_treis): one at a time"
@@ -187,7 +188,7 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 		frappe.db.sql("select release_lock(%s)", lock)
 
 
-def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account):
+def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account, pause=0):
 	if extra is None:  # not passed: the map rename_treis.treis wrote (an explicit extra, even {}, wins)
 		p = frappe.get_site_path("private", "rename_treis", "extra.json")
 		if os.path.exists(p):
@@ -205,8 +206,14 @@ def clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account):
 		frappe.throw("move_to_ffe: cutoff is required, e.g. 2025-09-29", Refused)
 	if flag(keep, 1):
 		frappe.throw("reverse move: run it with keep=0 (the chain rules only exist for the forward move)", Refused)
+	try:
+		secs = float(pause or 0)
+	except (TypeError, ValueError):
+		secs = -1
+	if not 0 <= secs <= 60:  # also refuses nan / inf
+		frappe.throw(f"move_to_ffe: pause is seconds to sleep after each document, 0 to 60, not {pause!r}", Refused)
 	return {"dry_run": flag(dry_run, 1), "batch": 1, "keep": flag(keep, 1), "extra": extra,  # batch: 1 whatever is passed
-		"old": old, "new": new, "cutoff": str(getdate(cutoff)), "stock_account": stock_account or ""}
+		"old": old, "new": new, "cutoff": str(getdate(cutoff)), "stock_account": stock_account or "", "pause": secs}
 
 
 def flag(v, default):
@@ -227,8 +234,8 @@ def fmt(sec):
 
 
 class Move:
-	def __init__(self, dry_run, batch, keep, extra, old, new, cutoff, stock_account):
-		self.dry_run, self.batch, self.keep, self.extra = dry_run, batch, keep, extra
+	def __init__(self, dry_run, batch, keep, extra, old, new, cutoff, stock_account, pause=0):
+		self.dry_run, self.batch, self.keep, self.extra, self.pause = dry_run, batch, keep, extra, pause
 		self.old, self.new, self.cutoff, self.stock_account = old, new, cutoff, stock_account
 		self.old_sfx = " - " + frappe.db.get_value("Company", old, "abbr")
 		self.new_sfx = " - " + frappe.db.get_value("Company", new, "abbr")
@@ -291,6 +298,7 @@ class Move:
 					if not self.dry_run:
 						for i in range(0, len(names), self.batch):
 							self.move(dt, names[i : i + self.batch], self.old)
+							time.sleep(self.pause)  # after the commit, outside any transaction
 					if (only and k >= len(only)) or (not only and n < CHUNK):
 						break
 				if not self.dry_run and dt not in self.done:
@@ -947,6 +955,7 @@ class Move:
 				{"dt": dt, "old": self.old, "new": self.new, "cutoff": self.cutoff})
 			for i in range(0, len(names), self.batch):
 				self.move(dt, names[i : i + self.batch], self.new, "swept")
+				time.sleep(self.pause)
 
 	# ---- stock: OLD hands its stock at the cutoff to NEW, then balances are reposted
 
