@@ -6,6 +6,8 @@
 #   preflight, audit, snap {'tag': 'base'}, rename, abbr, code, treis {'gstin': ...} (also sets Treis's defaults; treis_defaults
 #   re-applies them), gst {'gstins': [...]}, snap {'tag': 'p1'}, compare {'a': 'base', 'b': 'p1'}; after the move: riv_company,
 #   chain, split, snap {'tag': 'p2'}, compare {'a': 'p1', 'b': 'p2'} (read its before_cutoff_* keys: users post meanwhile)
+# Every step takes old, new, old_abbr, new_abbr, cutoff (defaults: the constants below); the first write step records them in
+# args.json, and while it exists every step but preflight and compare refuses other values.
 # Write steps refuse unless the site is closed (preflight shows every check), audit / snap / chain / split while a move runs;
 # every step exits non-zero with the real error.
 # Evidence (steps.jsonl, one JSON per step, abbr.sql, extra.json for move_to_treis): sites/<site>/private/rename_treis.
@@ -23,6 +25,8 @@ from frappe.utils import cint, flt, now_datetime
 OLD, NEW = "Treis Solutions LLP", "FuelBuddy Future Energy Private Limited"  # rename turns OLD into NEW; treis re-creates OLD
 OLD_ABBR, NEW_ABBR = "TSL", "FFEPL"
 CUTOFF = "2025-09-29"
+ARGS = ("old", "new", "old_abbr", "new_abbr", "cutoff")  # every step's kwargs for the five above (set_args)
+DEFAULTS = dict(zip(ARGS, (OLD, NEW, OLD_ABBR, NEW_ABBR, CUTOFF)))
 KEEP_EINVOICED = 1  # documents from the cutoff on with an IRN / e-way bill keep Treis's GSTIN and address (filed under it)
 KEY_DTS = ("Quotation", "Sales Order", "Delivery Note", "Sales Invoice", "Purchase Order", "Purchase Receipt", "Purchase Invoice",
 	"Payment Entry", "Journal Entry", "Stock Entry", "Stock Reconciliation", "Material Request", "Bank Transaction", "Period Closing Voucher")
@@ -38,11 +42,12 @@ class Refused(frappe.ValidationError):
 
 def exits(fn):
 	"""Exit 1 with the real message on any error: v14 bench execute retries a method that raised through eval, which buries the
-	error under a NameError, but lets SystemExit through. A refusal prints no traceback."""
+	error under a NameError, but lets SystemExit through. A refusal prints no traceback. The five ARGS are set first."""
 
 	@functools.wraps(fn)
 	def step(*args, **kwargs):
 		try:
+			set_args(kwargs)
 			return fn(*args, **kwargs)
 		except Exception as e:
 			if isinstance(e, Refused):
@@ -53,23 +58,66 @@ def exits(fn):
 	return step
 
 
+def set_args(kw):
+	"""Pops the five ARGS from a step's kwargs (not passed: DEFAULTS), refuses bad values and sets the globals for this call."""
+	global OLD, NEW, OLD_ABBR, NEW_ABBR, CUTOFF
+	a = {k: kw.pop(k, DEFAULTS[k]) for k in ARGS}
+	a = {k: v.strip() if isinstance(v, str) else v for k, v in a.items()}
+	for k, v in a.items():
+		if not isinstance(v, str) or not v:
+			frappe.throw(f"{k} must be a non-empty string, not {v!r} (leave it out for the default {DEFAULTS[k]!r})", Refused)
+	if a["old"].lower() == a["new"].lower():  # the database compares names case-insensitively
+		frappe.throw(f"old and new must be two different companies, not both {a['old']!r}", Refused)
+	for k in ("old_abbr", "new_abbr"):
+		if not (a[k].isascii() and a[k].isalnum()):  # pasted into SQL text and a regexp
+			frappe.throw(f"{k} {a[k]!r}: letters A-Z, a-z and digits 0-9 only", Refused)
+	if a["old_abbr"].lower() == a["new_abbr"].lower():
+		frappe.throw(f"old_abbr and new_abbr must differ, not both {a['old_abbr']!r}", Refused)
+	try:  # strict: year first, a real day
+		a["cutoff"] = "%04d-%02d-%02d" % time.strptime(a["cutoff"], "%Y-%m-%d")[:3]
+	except ValueError:
+		frappe.throw(f"cutoff {a['cutoff']!r} is not a date: give it as YYYY-MM-DD, e.g. 2025-09-29", Refused)
+	OLD, NEW, OLD_ABBR, NEW_ABBR, CUTOFF = (a[k] for k in ARGS)
+	print("values in use:", a, flush=True)
+
+
+def in_use():
+	return dict(zip(ARGS, (OLD, NEW, OLD_ABBR, NEW_ABBR, CUTOFF)))
+
+
+def check_args():
+	"""Refuses this call's values while args.json (recorded by the first write step) holds other ones."""
+	rec = load("args.json")
+	if rec is not None and rec != in_use():
+		frappe.throw(f"the values in use {in_use()} differ from the ones the first write step recorded in "
+			f"{ev('args.json', make=False)}: {rec}. Pass the same values to every step (delete args.json only if the database was "
+			"restored to before the rename)", Refused)
+
+
 def write_step(fn):
-	"""Closed site, one write step at a time and no move meanwhile, a rollback on any error."""
+	"""Closed site, one write step at a time and no move meanwhile, a rollback on any error; the first one records args.json."""
 
 	@functools.wraps(fn)
 	def step(*args, **kwargs):
 		if not frappe.db.sql("select get_lock('rename_treis', 0)")[0][0]:
 			frappe.throw("another rename_treis step is running", Refused)
+		fresh = False
 		try:
+			check_args()  # under the lock: no other write step records args.json meanwhile
 			bad = [c for c, ok in closed_site(fn.__name__ == "rename" and not cint(kwargs.get("backup_checked"))) if not ok]
 			if bad:
 				frappe.throw("the site is not closed, still needed: " + "; ".join(bad), Refused)
 			if not frappe.db.sql("select get_lock('move_to_ffe', 0)")[0][0]:  # held for the whole step: no move starts meanwhile
 				frappe.throw("a move (lock move_to_ffe) started meanwhile", Refused)
+			fresh = load("args.json") is None
+			if fresh:
+				save("args.json", in_use())
 			frappe.flags.webhooks = {}  # no webhook fires from this process, even from a stale cache
 			return fn(*args, **kwargs)
-		except BaseException:
+		except BaseException as e:
 			frappe.db.rollback()
+			if fresh and isinstance(e, Refused):  # the step's own guards refuse before it writes: nothing to record
+				os.remove(ev("args.json", make=False))
 			raise
 		finally:
 			frappe.db.sql("select release_lock('move_to_ffe')")
@@ -83,6 +131,7 @@ def read_step(fn):
 
 	@functools.wraps(fn)
 	def step(*args, **kwargs):
+		check_args()
 		if not frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0]:
 			frappe.throw("a move is running, still needed: no move_to_ffe / move_to_treis run (lock move_to_ffe free)", Refused)
 		return fn(*args, **kwargs)
@@ -193,7 +242,11 @@ def abbr_done():
 # ---------------------------------------------------------------- preflight / audit: read-only, before anything runs
 @exits
 def preflight():
-	"""Read-only, never refuses: prints every closed-site check and how far phase 1 got."""
+	"""Read-only, never refuses (bad values aside): prints args.json, every closed-site check and how far phase 1 got."""
+	rec = load("args.json")
+	print("args.json (recorded by the first write step):", "none recorded" if rec is None else rec, flush=True)
+	if rec not in (None, in_use()):
+		print("FAIL args.json differs from the values in use: every step but compare refuses them", flush=True)
 	checks = closed_site(backup=True)
 	for label, ok in checks:
 		print("pass" if ok else "FAIL", label, flush=True)
@@ -219,7 +272,7 @@ def audit():
 	if not frappe.db.exists("Company", OLD) or frappe.db.exists("Company", NEW):
 		frappe.throw(f"audit runs before rename, while only {OLD} exists", Refused)
 	gstin, pan = frappe.db.get_value("Company", OLD, ["gstin", "pan"])
-	needles = [n for n in (OLD, "Treis", " - TSL", gstin, pan) if n]
+	needles = [n for n in (OLD, "Treis", " - " + OLD_ABBR, gstin, pan) if n]
 	where = {"Server Script": ["script"], "Client Script": ["script"], "Custom Field": ["default", "options", "depends_on"],
 		"Property Setter": ["value"], "Print Format": ["html", "css"], "Report": ["query", "report_script", "javascript"],
 		"Notification": ["condition", "message", "subject"], "Letter Head": ["content", "footer"], "Email Template": ["response"],
@@ -558,9 +611,10 @@ def gstin_of(value, label):
 @write_step
 def code():
 	if frappe.db.exists("Company", OLD):
-		frappe.throw(f"{OLD} exists: code runs after rename + abbr and before treis (' - TSL' names are Treis's own again)", Refused)
+		frappe.throw(f"{OLD} exists: code runs after rename + abbr and before treis (' - {OLD_ABBR}' names are Treis's own again)",
+			Refused)
 	if not abbr_done():
-		frappe.throw("abbr has not finished (_rn_map exists or the abbreviation is not FFEPL yet): run abbr first", Refused)
+		frappe.throw(f"abbr has not finished (_rn_map exists or the abbreviation is not {NEW_ABBR} yet): run abbr first", Refused)
 	changed = []
 	for dt, name, f in code_refs():
 		frappe.db.sql(f"update `tab{dt}` set `{f}` = replace(`{f}`, %s, %s) where name = %s", (f" - {OLD_ABBR}", f" - {NEW_ABBR}", name))
@@ -587,7 +641,7 @@ def treis(gstin=None, treis_gstin=None):
 	map into extra.json (move_to_treis's extra). gstin: FuelBuddy's confirmed main GSTIN. treis_gstin: Treis's own master GSTIN
 	(default: the master GSTIN the company had before the first run, kept in treis_master.json)."""
 	if not abbr_done():
-		frappe.throw("abbr has not finished (_rn_map exists or the abbreviation is not FFEPL yet): run abbr first", Refused)
+		frappe.throw(f"abbr has not finished (_rn_map exists or the abbreviation is not {NEW_ABBR} yet): run abbr first", Refused)
 	if not frappe.db.exists("Company", OLD) and code_refs():
 		frappe.throw(f"code has not run: {len(code_refs())} scripts / settings still name records '... - {OLD_ABBR}', which mean "
 			f"Treis's twins once treis has run: run code first", Refused)
