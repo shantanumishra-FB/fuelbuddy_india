@@ -154,6 +154,7 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 	move_to_ffe, as the forward move does, and none starts while a rename_treis step runs. only = some doctypes to move (a
 	filter); finish=0 skips sweep / hand-over / Bins (the default with only); a last run without only finishes, and only with the
 	site closed. A real run needs ERPNext's repost job stopped."""
+	frappe.flags.webhooks = {}  # no webhook fires from this process, even from a stale cache (v14 run_webhooks reads this flag first)
 	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
 	lock, busy = "move_to_ffe", None
 	if not frappe.db.sql("select is_free_lock('rename_treis')")[0][0]:
