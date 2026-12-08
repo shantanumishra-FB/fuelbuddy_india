@@ -10,7 +10,7 @@
 #   bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'finish': 0}"  (site open; on the server,
 #   in screen / tmux), then the same without 'finish' with the site closed: only that run does the last step (sweep, hand-over, Bins)
 #   or POST /api/method/fuelbuddy_india.move_to_treis.start {"dry_run": 0} (System Manager; never the last step; holds a long-queue
-#   worker for days).
+#   worker for days). A real run needs ERPNext's repost job stopped (README).
 # Progress: Error Log "move_to_ffe started" (updated every 10 s). Result: Error Log "move_to_ffe finished".
 import functools
 import json
@@ -84,6 +84,7 @@ FOLLOW = {"Asset Depreciation Schedule": ["asset", "Asset"]}  # moved once the d
 MAP = "move_to_ffe_map"
 REVERSE = 1  # this copy moves documents dated BEFORE the cutoff (old = renamed company, new = the re-created one); keep must be 0
 HANDOVER = "move\\_to\\_ffe reverse stock hand-over%"  # LIKE pattern of the hand-over receipts' remarks: a re-run leaves them in OLD
+REPOST_JOB = "erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries"
 
 
 def _cache():
@@ -132,12 +133,27 @@ def exits_on_refusal(fn):
 	return wrapped
 
 
+def repost_job_risks():
+	"""What could let ERPNext's repost job run during the move, as "still needed" items ([] = nothing). v14: the hourly run and the
+	Start Reposting button (Scheduled Job Type.enqueue(force=True), which ignores stopped) both queue RQ job scheduled_job::<method>."""
+	out = []
+	if not cint(frappe.db.get_value("Scheduled Job Type", {"method": REPOST_JOB}, "stopped")):
+		out.append("Scheduled Job Type repost_item_valuation.repost_entries stopped (README)")
+	try:
+		if is_job_enqueued(f"scheduled_job::{REPOST_JOB}"):
+			out.append("no repost job of this site queued or running in RQ (Start Reposting runs one even while the job is stopped): "
+				"let it end, or delete it in the RQ Job list")
+	except Exception as e:  # fail closed: no check, no move
+		out.append(f"RQ reachable, to check for a repost job ({type(e).__name__}: {e})")
+	return out
+
+
 @exits_on_refusal
 def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, only=None, finish=None):
 	"""One document per commit (batch is ignored, always 1); one run at a time: every run, with only or not, takes the lock
 	move_to_ffe, as the forward move does, and none starts while a rename_treis step runs. only = some doctypes to move (a
 	filter); finish=0 skips sweep / hand-over / Bins (the default with only); a last run without only finishes, and only with the
-	site closed."""
+	site closed. A real run needs ERPNext's repost job stopped."""
 	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
 	lock, busy = "move_to_ffe", None
 	if not frappe.db.sql("select is_free_lock('rename_treis')")[0][0]:
@@ -149,6 +165,9 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 	try:
 		finish = cint(finish) if finish is not None else int(not only)
 		if not args["dry_run"]:
+			bad = repost_job_risks()
+			if bad:
+				frappe.throw("ERPNext's repost job could run during the move, still needed: " + "; ".join(bad), Refused)
 			bad = [c for c, ok in closed_site(False, move_lock=False) if not ok] if finish else []
 			if bad:
 				frappe.throw("the last step (sweep, stock hand-over, Bins) needs the site closed, still needed: " + "; ".join(bad)
@@ -596,8 +615,13 @@ class Move:
 		return [k.split("|", 1)[1] for k in self.lcv if k.split("|", 1)[0] == dt]
 
 	def preflight(self):
-		"""Settings that would refuse the stock hand-over (block) or hold back the reposts (warn). Reads settings only, never documents."""
+		"""Settings that would refuse the stock hand-over (block); in a dry run, what a real run refuses (warn). Reads settings only,
+		never documents."""
 		block, warn, edge = [], [], getdate(add_days(self.cutoff, -1))  # the hand-over posts the day before the cutoff
+		bad = repost_job_risks() if self.dry_run else []  # a real run refused at its start already
+		if bad:
+			warn.append("a real run refuses: ERPNext's repost job could run during the move (it must wait until "
+				"rename_treis.riv_company has run), still needed: " + "; ".join(bad))
 		for co in (self.old, self.new):
 			if frappe.get_meta("Company").has_field("accounts_frozen_till_date"):
 				frz = frappe.db.get_value("Company", co, "accounts_frozen_till_date")
@@ -650,19 +674,6 @@ class Move:
 		if role and frappe.db.exists("Has Role", {"parenttype": "User", "role": role}) and not frappe.db.exists("Has Role",
 				{"parenttype": "User", "role": role, "parent": frappe.session.user}):
 			block.append(f"Stock Settings lets only role {role} post back-dated stock (give it to {frappe.session.user} or clear the setting)")
-		from frappe.utils.scheduler import get_scheduler_status
-
-		if (get_scheduler_status() or {}).get("status") != "active":
-			warn.append("the scheduler is off or paused (System Settings, or pause_scheduler / maintenance_mode in site config)")
-		job = "erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries"
-		if frappe.get_meta("Stock Reposting Settings").has_field("enable_parallel_reposting") and frappe.db.get_single_value(
-				"Stock Reposting Settings", "enable_parallel_reposting"):
-			job = "erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.run_parallel_reposting"
-		iw = frappe.db.count("Repost Item Valuation", {"based_on": "Item and Warehouse", "company": self.old, "docstatus": 1,
-			"status": ["in", ["Queued", "In Progress"]], "posting_date": ["<", self.cutoff]})
-		if iw and not frappe.db.get_value("Scheduled Job Type", {"method": job}, "stopped"):
-			warn.append(f"{iw} queued Item-and-Warehouse reposts dated before the cutoff may repost {self.old} warehouses mid-move: stop "
-				f"Scheduled Job Type {job} until rename_treis.riv_company has run (voucher reposts move with their documents)")
 		for co in (self.old, self.new):
 			an = self.stock_account + " - " + frappe.db.get_value("Company", co, "abbr")
 			a = frappe.db.get_value("Account", an, ["company", "is_group", "disabled", "freeze_account", "account_type"], as_dict=True)
@@ -1086,6 +1097,10 @@ class Move:
 		t = time.time()
 		if state == "running" and not force and t - self.last_write < PROGRESS_EVERY:
 			return
+		bad = repost_job_risks() if state == "running" and not self.dry_run else []
+		if bad:  # progress runs between documents only: nothing is left half done
+			frappe.throw("stopped after the last committed document: ERPNext's repost job could run during the move, still needed: "
+				+ "; ".join(bad) + ". Run again once that is fixed (it continues)", Refused)
 		self.last_write = t
 		el = t - self.t0
 		kept = sum(x["kept"] for x in self.stats.values())
@@ -1144,7 +1159,7 @@ class Move:
 			lines.append("fix these before the stock hand-over (the move itself does not wait for them), then run again:")
 			lines += ["  " + b for b in self.block]
 		if self.warn:
-			lines.append("the stock reposts wait until:")
+			lines.append("warnings:")
 			lines += ["  " + w for w in self.warn]
 		if self.unmapped:
 			lines.append(f"{self.old} records with no {self.new} twin (documents whose ledgers use them fail; map them in extra):")

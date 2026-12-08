@@ -87,9 +87,11 @@ the run long (likely days), so prefer bench execute to `start`, which holds a lo
 7 days (check `status`, then start it again).
 
 ERPNext's repost job stays stopped from part 1 until after `riv_company`: Item-and-Warehouse reposts dated before the cutoff and
-reposts queued during the move only follow it with `rename_treis.riv_company` (the run prints a warning at its start while such
-reposts are queued and the job is on). Nobody should press "Start Reposting" on a Repost Item Valuation meanwhile: it runs the
-job even while it is stopped, and any user who can open one can press it.
+reposts queued during the move only follow it with `rename_treis.riv_company`. A real run refuses unless the job is stopped and no
+repost job of this site is queued or running in RQ (also when it can't reach RQ); it checks again every 10 s and, when that
+changes, stops after the current document (run it again once fixed: it continues). A dry run only warns. Repost Item Valuations
+left "In Progress" by an earlier job don't matter. Nobody should press "Start Reposting" on a Repost Item Valuation meanwhile: it
+runs the job even while it is stopped (the move then stops, but the reposts run), and any user who can open one can press it.
 
 A run that does the last step (`finish` 1, the default without `only`) refuses unless the site is closed (the closed-site checks
 of rename_treis's write steps except the move lock, which the run holds), and skips the last step, with a message, if the site was
