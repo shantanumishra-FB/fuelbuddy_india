@@ -56,6 +56,22 @@ Before it:
 - the company is renamed (name and abbreviation)
 - Treis Solutions LLP is re-created with twins of its accounts, warehouses and cost centers, and its Company defaults are set
 
+It runs in two parts, on the server in a screen or tmux session:
+
+1. Site open, ERPNext's repost job stopped: a dry run, then the move with `'finish': 0` (the long part).
+2. Site closed (Rename, below): the same run without `finish`. It moves what is left, then does the last step: the sweep, the
+   stock hand-over and the Bins. Then `riv_company`, `chain`, `split`, `snap p2` and `compare` (Rename, below), start the repost
+   job and reopen the site.
+
+```
+bench --site <site> execute frappe.db.set_value --args "['Scheduled Job Type', {'method': 'erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries'}, 'stopped', 1]"
+bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 1, 'keep': 0}"
+bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'keep': 0, 'finish': 0}"   # 1: site open
+bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'keep': 0}"                # 2: site closed
+```
+
+Part 1 can also be started from the browser console (System Manager); `start` never does the last step:
+
 ```js
 frappe.call({method: "fuelbuddy_india.move_to_treis.start", args: {dry_run: 1}, callback: r => console.log(r.message)})
 frappe.call({method: "fuelbuddy_india.move_to_treis.start", args: {dry_run: 0, keep: 0}, callback: r => console.log(r.message)})
@@ -67,21 +83,20 @@ document per commit (`batch` is ignored, always 1), together with its Repost Ite
 one statement at a time, and one run at a time (every run, with or without `only`, takes the same lock as move_to_ffe; none
 starts while a rename_treis step runs; `start` refuses while a move is queued or running). The stock hand-over goes one
 item/warehouse pair per commit: the issue, the receipt, ERPNext's shift of the later stock rows and a queued repost. That makes
-the run long (likely days), so run it in a screen or tmux session on the server with
-`bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'keep': 0}"`
-rather than with `start`, which holds a long-queue worker for the whole run (ERPNext's hourly reposts use that queue) and stops
-after 7 days (check `status`, then start it again). Stop ERPNext's repost job for the move: Item-and-Warehouse reposts dated
-before the cutoff and reposts queued during the move only follow it with `rename_treis.riv_company` (the run prints a warning at
-its start while such reposts are queued and the job is on). Until then nobody should press "Start Reposting" on a Repost Item
-Valuation: it runs the job even while it is stopped, and any user who can open one can press it. Start the job again after
-`riv_company` (below). To stop it:
+the run long (likely days), so prefer bench execute to `start`, which holds a long-queue worker for the whole run and stops after
+7 days (check `status`, then start it again).
 
-```
-bench --site <site> execute frappe.db.set_value --args "['Scheduled Job Type', {'method': 'erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries'}, 'stopped', 1]"
-```
+ERPNext's repost job stays stopped from part 1 until after `riv_company`: Item-and-Warehouse reposts dated before the cutoff and
+reposts queued during the move only follow it with `rename_treis.riv_company` (the run prints a warning at its start while such
+reposts are queued and the job is on). Nobody should press "Start Reposting" on a Repost Item Valuation meanwhile: it runs the
+job even while it is stopped, and any user who can open one can press it.
+
+A run that does the last step (`finish` 1, the default without `only`) refuses unless the site is closed (the closed-site checks
+of rename_treis's write steps except the move lock, which the run holds), and skips the last step, with a message, if the site was
+reopened meanwhile.
 
 `run()` also takes `only` (a list of doctypes to move) and `finish` (0 skips the sweep, the stock hand-over and the Bins; the
-default with `only`); a last run without `only` finishes.
+default with `only`); the last run, without `only` or `finish` and with the site closed, finishes.
 
 Re-running is safe, also after a killed or failed run: it continues with whatever is still before the cutoff in the renamed
 company and never hands the stock over twice (the hand-over receipts stay where they are).
@@ -123,7 +138,7 @@ bench --site <site> execute fuelbuddy_india.rename_treis.snap --kwargs "{'tag': 
 bench --site <site> execute fuelbuddy_india.rename_treis.compare --kwargs "{'a': 'base', 'b': 'p1'}"
 ```
 
-Then reopen the site (below) and start the move.
+Then stop the repost job (Reverse move, above), reopen the site (below) and run part 1 of the move.
 
 - `preflight`: read-only; the closed-site checks, the newest backup, which companies exist, whether abbr or treis is unfinished.
 - `audit`: before rename only; what names Treis or " - TSL" (scripts, reports, print formats, ...).
@@ -151,9 +166,10 @@ After killing a step (or losing the SSH session), wait until `SHOW PROCESSLIST` 
 connection) before running it again: the rename_treis lock is held until then. After a killed `rename`, run `rename` again: it
 puts the orphan Singles back (preflight shows their `custom` flag).
 
-After the move, close the site again for `riv_company`, then:
+After part 1 of the move, close the site again (as above), then finish the move and check it, and start the repost job:
 
 ```
+bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'keep': 0}"   # part 2 of the move
 bench --site <site> execute fuelbuddy_india.rename_treis.riv_company
 bench --site <site> execute fuelbuddy_india.rename_treis.chain
 bench --site <site> execute fuelbuddy_india.rename_treis.split

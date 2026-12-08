@@ -77,8 +77,9 @@ def write_step(fn):
 	return exits(step)
 
 
-def closed_site(backup):
-	"""[(check, passed)]: every write step needs all of them; backup=True adds the backup check (rename)."""
+def closed_site(backup, move_lock=True):
+	"""[(check, passed)]: every write step needs all of them; backup=True adds the backup check (rename); move_lock=False leaves
+	out the move lock (move_to_treis's last step holds it)."""
 	from frappe.utils.background_jobs import get_workers
 	from frappe.utils.scheduler import is_scheduler_disabled
 
@@ -92,8 +93,9 @@ def closed_site(backup):
 		"emails muted (mute_emails)": frappe.are_emails_muted,
 		"no enabled Webhook": lambda: not frappe.db.count("Webhook", {"enabled": 1}),
 		"no RQ worker alive": lambda: not get_workers(),
-		"no move_to_ffe / move_to_treis run (lock move_to_ffe free)": lambda: frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0],
 	}
+	if move_lock:
+		checks["no move_to_ffe / move_to_treis run (lock move_to_ffe free)"] = lambda: frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0]
 	if backup:
 		checks["a database backup newer than site_config.json (rename only; backup_checked=1 skips it)"] = backup_newer
 	out = []

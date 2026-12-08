@@ -7,8 +7,10 @@
 # item/warehouse pair per commit). keep must be 0; batch is ignored (always 1); extra defaults to rename_treis's extra.json.
 # Before it: the company is renamed (name + abbreviation), and Treis is re-created with twins of its accounts, warehouses and cost
 # centers and with its Company defaults set.
-#   bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0}"  (on the server, in screen / tmux)
-#   or POST /api/method/fuelbuddy_india.move_to_treis.start {"dry_run": 0} (System Manager; holds a long-queue worker for days)
+#   bench --site <site> execute fuelbuddy_india.move_to_treis.run --kwargs "{'dry_run': 0, 'finish': 0}"  (site open; on the server,
+#   in screen / tmux), then the same without 'finish' with the site closed: only that run does the last step (sweep, hand-over, Bins)
+#   or POST /api/method/fuelbuddy_india.move_to_treis.start {"dry_run": 0} (System Manager; never the last step; holds a long-queue
+#   worker for days).
 # Progress: Error Log "move_to_ffe started" (updated every 10 s). Result: Error Log "move_to_ffe finished".
 import functools
 import json
@@ -22,7 +24,7 @@ from frappe.utils.background_jobs import is_job_enqueued
 from rq import get_current_job
 from rq.timeouts import BaseTimeoutException
 
-from fuelbuddy_india.rename_treis import Refused
+from fuelbuddy_india.rename_treis import Refused, closed_site
 
 OLD = "FuelBuddy Future Energy Private Limited"
 NEW = "Treis Solutions LLP"
@@ -94,14 +96,15 @@ COUNT_LIMIT = 10  # seconds a doctype's total count may take; past it the progre
 @frappe.whitelist(methods=["POST"])
 def start(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT):
 	"""Queue the move on the long queue, unless a move (this one or move_to_ffe) is queued or running. dry_run=1 only counts.
-	batch is ignored: always one document per commit."""
+	batch is ignored: always one document per commit. Never the last step (finish=0): it needs bench execute with the site closed."""
 	frappe.only_for("System Manager")
 	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
 	if is_job_enqueued("move_to_ffe") or not frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0]:
 		frappe.throw("move_to_ffe is already queued or running (see status): one run at a time")
 	# ponytail: holds one long-queue worker for the whole run (days at one document per commit); prefer bench execute on the server
-	job = frappe.enqueue(f"{__name__}.run", queue="long", timeout=7 * 86400, job_id="move_to_ffe", **args)
-	return {"queued": bool(job), **args}
+	job = frappe.enqueue(f"{__name__}.run", queue="long", timeout=7 * 86400, job_id="move_to_ffe", finish=0, **args)
+	return {"queued": bool(job), **args, "finish": 0, "last_step": "not run by start: run it with bench execute and the site "
+		"closed (README)"}
 
 
 @frappe.whitelist()
@@ -133,7 +136,8 @@ def exits_on_refusal(fn):
 def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF, stock_account=STOCK_ACCOUNT, only=None, finish=None):
 	"""One document per commit (batch is ignored, always 1); one run at a time: every run, with only or not, takes the lock
 	move_to_ffe, as the forward move does, and none starts while a rename_treis step runs. only = some doctypes to move (a
-	filter); finish=0 skips sweep / hand-over / Bins (the default with only); a last run without only finishes."""
+	filter); finish=0 skips sweep / hand-over / Bins (the default with only); a last run without only finishes, and only with the
+	site closed."""
 	args = clean_args(dry_run, batch, keep, extra, old, new, cutoff, stock_account)
 	lock, busy = "move_to_ffe", None
 	if not frappe.db.sql("select is_free_lock('rename_treis')")[0][0]:
@@ -143,10 +147,16 @@ def run(dry_run=1, batch=1, keep=0, extra=None, old=OLD, new=NEW, cutoff=CUTOFF,
 	if busy:
 		frappe.throw(busy, Refused)
 	try:
+		finish = cint(finish) if finish is not None else int(not only)
+		if not args["dry_run"]:
+			bad = [c for c, ok in closed_site(False, move_lock=False) if not ok] if finish else []
+			if bad:
+				frappe.throw("the last step (sweep, stock hand-over, Bins) needs the site closed, still needed: " + "; ".join(bad)
+					+ ". While the site is open, run with 'finish': 0; then close the site (README) and run again to finish", Refused)
 		m = Move(**args)
 		if only:
 			m.dts = {k: v for k, v in m.dts.items() if k in only}
-		m.finish = cint(finish) if finish is not None else int(not only)
+		m.finish = finish
 		return m.run()
 	except Exception as e:
 		st = _cache().get_value("move_to_ffe:progress") or {}
@@ -276,12 +286,18 @@ class Move:
 				break
 		notes = []
 		if not self.dry_run and getattr(self, "finish", 1):
-			self.sweep()
-			if self.stock_account and self.block:
-				notes = ["stock hand-over not done yet: fix the settings listed above, then run again (it hands over then)"]
-			elif self.stock_account:
-				notes = self.hand_over()
-			notes += self.fix_bins()
+			bad = [c for c, ok in closed_site(False, move_lock=False) if not ok]
+			if bad:
+				notes = ["last step (sweep, stock hand-over, Bins) skipped: the site is no longer closed, still needed: "
+					+ "; ".join(bad) + ". The moved documents stay; close the site (README) and run again to finish"]
+				self.say(notes[0])
+			else:
+				self.sweep()
+				if self.stock_account and self.block:
+					notes = ["stock hand-over not done yet: fix the settings listed above, then run again (it hands over then)"]
+				elif self.stock_account:
+					notes = self.hand_over()
+				notes += self.fix_bins()
 		lines = self.summary(notes)
 		frappe.log_error(title="move_to_ffe " + ("dry run finished" if self.dry_run else "finished"), message="\n".join(lines))
 		self.progress(None, "", state="done")
