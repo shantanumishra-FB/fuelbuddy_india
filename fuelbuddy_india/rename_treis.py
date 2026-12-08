@@ -6,7 +6,8 @@
 #   preflight, audit, snap {'tag': 'base'}, rename, abbr, code, treis {'gstin': ...} (also sets Treis's defaults; treis_defaults
 #   re-applies them), gst {'gstins': [...]}, snap {'tag': 'p1'}, compare {'a': 'base', 'b': 'p1'}; after the move: riv_company,
 #   chain, split, snap {'tag': 'p2'}, compare {'a': 'p1', 'b': 'p2'} (read its before_cutoff_* keys: users post meanwhile)
-# Write steps refuse unless the site is closed (preflight shows every check); every step exits non-zero with the real error.
+# Write steps refuse unless the site is closed (preflight shows every check), audit / snap / chain / split while a move runs;
+# every step exits non-zero with the real error.
 # Evidence (steps.jsonl, one JSON per step, abbr.sql, extra.json for move_to_treis): sites/<site>/private/rename_treis.
 import functools
 import glob
@@ -73,6 +74,18 @@ def write_step(fn):
 		finally:
 			frappe.db.sql("select release_lock('move_to_ffe')")
 			frappe.db.sql("select release_lock('rename_treis')")
+
+	return exits(step)
+
+
+def read_step(fn):
+	"""A read-only step that scans big tables: refused while a move runs, so it never adds its scans to the move's load."""
+
+	@functools.wraps(fn)
+	def step(*args, **kwargs):
+		if not frappe.db.sql("select is_free_lock('move_to_ffe')")[0][0]:
+			frappe.throw("a move is running, still needed: no move_to_ffe / move_to_treis run (lock move_to_ffe free)", Refused)
+		return fn(*args, **kwargs)
 
 	return exits(step)
 
@@ -200,7 +213,7 @@ def preflight():
 	return {"evidence": ev(make=False), "failing": [c for c, ok in checks if not ok]}
 
 
-@exits
+@read_step
 def audit():
 	"""What refers to Treis by name, before anything runs -> audit.json."""
 	if not frappe.db.exists("Company", OLD) or frappe.db.exists("Company", NEW):
@@ -285,7 +298,7 @@ def stem(sql_col):
 	return f"regexp_replace({sql_col}, ' - ({OLD_ABBR}|{NEW_ABBR})$', '')"
 
 
-@exits
+@read_step
 def snap(tag):
 	t = time.time()
 	s = {}
@@ -914,7 +927,7 @@ def riv_company():
 	return {"updated": n}
 
 
-@exits
+@read_step
 def chain():
 	"""FuelBuddy's first stock row after the cutoff must continue from the qty its Treis twin closed with the day before (moved rows
 	are gone from the FuelBuddy warehouse; a hand-over receipt there must not count that stock twice)."""
@@ -947,7 +960,7 @@ def chain():
 	return {k: (len(v) if isinstance(v, list) else v) for k, v in res.items()}
 
 
-@exits
+@read_step
 def split():
 	"""After the move: payments / journals in one company that settle a document in the other (AR / AP split across the two)."""
 	# one row per settling PLE row: the settled document's company from a distinct list (a JE with 50 party rows counted once)

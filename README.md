@@ -200,6 +200,9 @@ sudo supervisorctl start <bench>-workers:
 bench --site <site> set-maintenance-mode off
 ```
 
+`audit`, `snap`, `chain` and `split` scan big tables, so they refuse while a move runs; `preflight` (small tables; it shows a
+running move as FAIL) and `compare` (reads only the snap files) don't.
+
 Safe to re-run: `preflight`, `snap`, `compare`, `chain`, `split` (read-only) and `audit` (before rename); `rename` (skips once
 renamed); `abbr` (continues an interrupted run; refuses once Treis exists); `code` (before treis); `treis` (reuses its copies and
 `treis_master.json`, merges `extra.json`, refuses another `gstin`); `treis_defaults`; `riv_company`; `gst` (reuses
