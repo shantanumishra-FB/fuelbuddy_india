@@ -733,13 +733,7 @@ class Move:
 	def move(self, dt, names, co, stat="moved"):
 		try:
 			moved = self.move_batch(dt, names, co)
-			self.stats[dt][stat] += len(moved)
-			try:
-				self.progress(dt, names[-1])
-				frappe.db.commit()
-			except Exception:
-				self.stats[dt][stat] -= len(moved)
-				raise
+			frappe.db.commit()
 		except BaseTimeoutException:  # RQ's job timeout: stop here, the document did nothing wrong (a new run continues)
 			frappe.db.rollback()
 			raise
@@ -757,6 +751,7 @@ class Move:
 				reference_doctype=dt, reference_name=names[0])
 			frappe.db.commit()
 			return
+		self.stats[dt][stat] += len(moved)
 		self.stock_pairs |= self.pending[0]
 		self.bin_pairs |= self.pending[0] | self.pending[1]
 		for reason, kdt, n in self.pending[2]:
@@ -764,6 +759,7 @@ class Move:
 			self.again.setdefault(kdt, []).append(n)
 			self.stats[dt]["kept"] += 1
 		self.pending = [set(), set(), []]
+		self.progress(dt, names[-1])  # after the document's commit, in a transaction of its own
 
 	def move_batch(self, dt, names, co):
 		v = {"names": tuple(names), "co": co, "dt": dt, "old": self.old, "now": now_datetime()}
@@ -1131,6 +1127,7 @@ class Move:
 		st["finished_types"] = list(self.finished.values())
 		title = f"move_to_ffe {'dry run ' if self.dry_run else ''}{state.split(':')[0]}: {moved:,} {word}, {failed:,} failed"
 		frappe.db.set_value("Error Log", self.log.name, {"method": title[:140], "error": "\n".join(lines)}, update_modified=False)
+		frappe.db.commit()  # its own short transaction: never shares a document's
 		_cache().set_value("move_to_ffe:progress", st, expires_in_sec=7 * 86400)
 		print(lines[0] + (" | " + lines[1] if len(lines) > 1 and lines[1].startswith("now") else ""), flush=True)
 		self.track += time.time() - t
